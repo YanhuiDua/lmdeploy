@@ -174,6 +174,9 @@ class ZMQMPEngine(MPEngine):
 
     async def _collective_rpc_streaming_async(self, func, *args, **kwargs):
         """Collective rpc call."""
+        start_event = kwargs.pop('_mp_start_event', None)
+        if start_event is not None:
+            start_event.set()
         async for out in self.rpc_client.async_stream_call(func, *args, **kwargs):
             yield out
 

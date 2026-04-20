@@ -4,7 +4,7 @@ import asyncio
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from lmdeploy.messages import PytorchEngineConfig
+from lmdeploy.messages import EngineOutput, PytorchEngineConfig, ResponseType
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.ray import RayContext, get_device_str, get_resource_kwargs
 from lmdeploy.utils import get_logger
@@ -40,17 +40,21 @@ class RayEngineWorker(EngineWorkerBase):
         """Create a stream task."""
         method = getattr(self, func)
         event = self._stream_aiter[stream_id][0]
+        result = EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
         try:
+            kwargs['_start_event'] = init_event
             generator = method(*args, **kwargs)
-            init_event.set()
             async for result in generator:
                 self._engine_output_gather.add(stream_id, result)
                 self._stream_aiter[stream_id][1] = (result, False)
                 event.set()
+        except Exception:
+            logger.exception(f'Stream task {stream_id} failed.')
         finally:
+            if not init_event.is_set():
+                init_event.set()
             self._stream_aiter[stream_id][1] = (result, True)
             event.set()
-            init_event.set()
 
     async def create_stream_task(self, func, *args, **kwargs):
         """Create a stream task."""
@@ -150,7 +154,10 @@ class RayMPEngine(MPEngine):
     async def _collective_rpc_streaming_async(self, func, *args, **kwargs):
         """Collective rpc call."""
         # ray generator would try cache every result, which is too verbose.
+        start_event = kwargs.pop('_mp_start_event', None)
         stream_id = await self._collective_rpc_async('create_stream_task', func, *args, **kwargs)
+        if start_event is not None:
+            start_event.set()
 
         stopped = False
         while not stopped:

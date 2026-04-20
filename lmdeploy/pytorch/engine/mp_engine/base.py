@@ -120,9 +120,8 @@ class MPEngineInstance(EngineInstanceBase):
         state = self.session_states[session_id]
         kwargs['session_id'] = session_id
         kwargs['notify_add_msg'] = True
+        kwargs['_mp_start_event'] = state.is_exists
         generator = self.engine._collective_rpc_streaming_async('instance_async_stream_infer', *args, **kwargs)
-        # session should have been added
-        state.is_exists.set()
 
         async for result in generator:
             yield result
