@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
-from lmdeploy.messages import ResponseType
+from lmdeploy.messages import EngineOutput, ResponseType
 from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeConnectionRequest,
     DistServeDropConnectionRequest,
@@ -20,6 +20,7 @@ logger = get_logger('lmdeploy')
 @dataclass
 class SessionState:
     is_exists: asyncio.Event = field(default_factory=asyncio.Event)
+    is_cancelled: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class MPEngine(EngineBase):
@@ -27,6 +28,7 @@ class MPEngine(EngineBase):
     def __init__(self) -> None:
         """Initialize mp engine."""
         self.session_states = defaultdict(SessionState)
+        self.pending_cancel_sessions = set()
         self.engine_config = self._collective_rpc('get_engine_config')
 
     def _collective_rpc(self, func, *args, **kwargs):
@@ -100,24 +102,38 @@ class MPEngineInstance(EngineInstanceBase):
     async def async_end(self, session_id: int):
         """End the given session."""
         if session_id not in self.session_states:
+            self.engine.pending_cancel_sessions.discard(session_id)
             logger.warning(f'Session {session_id} not found when end session.')
             return ResponseType.SESSION_NOT_EXIST
         await self.session_states[session_id].is_exists.wait()
         ret = await self.engine._collective_rpc_async('instance_async_end', session_id)
         self.session_states.pop(session_id)
+        self.engine.pending_cancel_sessions.discard(session_id)
         return ret
 
     async def async_cancel(self, session_id: int):
         """Stop current streaming inference."""
         if session_id not in self.session_states:
-            logger.warning(f'Session {session_id} not found when cancel session.')
-            return ResponseType.SESSION_NOT_EXIST
-        await self.session_states[session_id].is_exists.wait()
+            self.engine.pending_cancel_sessions.add(session_id)
+            logger.info(f'Session {session_id} not found when cancel session. Mark it pending cancel.')
+            return ResponseType.SUCCESS
+        state = self.session_states[session_id]
+        state.is_cancelled.set()
+        self.engine.pending_cancel_sessions.add(session_id)
+        if not state.is_exists.is_set():
+            logger.info(f'Session {session_id} is not started when cancel session. Mark it pending cancel.')
+            return ResponseType.SUCCESS
         return await self.engine._collective_rpc_async('instance_async_cancel', session_id)
 
     async def async_stream_infer(self, session_id: int, *args, **kwargs):
         """Send stream inference request."""
         state = self.session_states[session_id]
+        if session_id in self.engine.pending_cancel_sessions or state.is_cancelled.is_set():
+            logger.info(f'Session {session_id} was cancelled before stream inference starts.')
+            state.is_cancelled.set()
+            state.is_exists.set()
+            yield EngineOutput(ResponseType.CANCEL, [])
+            return
         kwargs['session_id'] = session_id
         kwargs['notify_add_msg'] = True
         kwargs['_mp_start_event'] = state.is_exists

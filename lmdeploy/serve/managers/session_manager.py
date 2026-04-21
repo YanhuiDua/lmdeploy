@@ -217,13 +217,17 @@ class SessionManager:
     async def async_abort_all(self):
         """Abort all sessions."""
         logger.info(f'[SessionManager] aborting all {len(self.sessions)} sessions')
+        sessions = list(self.sessions.values())
         tasks = []
-        for session in list(self.sessions.values()):
+        for session in sessions:
             tasks.append(session.async_abort())
-        await asyncio.gather(*tasks, return_exceptions=True)
-        # "abort all" is designed for async RL. The aborted sessions will be no longer used,
-        # so we clear the sessions here.
-        self.sessions.clear()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for session, result in zip(sessions, results):
+            if isinstance(result, Exception):
+                logger.debug(f'[SessionManager] session {session.session_id} abort exception caught: {result}')
+        # Keep sessions tracked until their generate tasks finish and remove
+        # themselves. Clearing here can lose sessions whose backend request has
+        # not been created yet, making later abort_all calls unable to stop them.
 
     def has(self, session_id):
         return session_id in self.sessions
